@@ -25,6 +25,7 @@ import hmac
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import os
 import streamlit as st
 
 
@@ -32,49 +33,54 @@ st.set_page_config(
     page_title="RET FİLYOS (FAZ 2) | ENGINEERING MDR DASHBOARD", page_icon="📊", layout="wide"
 )
 
-# Shared-password access gate. Configure APP_PASSWORD in Streamlit Cloud Secrets,
-# never inside the public GitHub repository.
-@st.cache_resource
-def _authorized_tokens():
-    return {}
+# Local-only bypass enabled by BASLAT.bat. Cloud still requires APP_PASSWORD.
+LOCAL_NO_AUTH = os.environ.get("RET_LOCAL_NO_AUTH") == "1"
+auth_token = ""
+if not LOCAL_NO_AUTH:
+    # Shared-password access gate. Configure APP_PASSWORD in Streamlit Cloud Secrets,
+    # never inside the public GitHub repository.
+    @st.cache_resource
+    def _authorized_tokens():
+        return {}
 
-access_tokens = _authorized_tokens()
-now_auth = time.time()
-for token, expiry in list(access_tokens.items()):
-    if expiry < now_auth:
-        access_tokens.pop(token, None)
+    access_tokens = _authorized_tokens()
+    now_auth = time.time()
+    for token, expiry in list(access_tokens.items()):
+        if expiry < now_auth:
+            access_tokens.pop(token, None)
 
-try:
-    expected_password = str(st.secrets.get("APP_PASSWORD", ""))
-except (FileNotFoundError, KeyError):
-    expected_password = ""
-if not expected_password:
-    st.error("APP_PASSWORD ayarlanmamış. Streamlit Cloud > App settings > Secrets bölümüne ekleyin.")
-    st.stop()
+    try:
+        expected_password = str(st.secrets.get("APP_PASSWORD", ""))
+    except (FileNotFoundError, KeyError):
+        expected_password = ""
+    if not expected_password:
+        st.error("APP_PASSWORD ayarlanmamış. Streamlit Cloud > App settings > Secrets bölümüne ekleyin.")
+        st.stop()
 
-auth_token = st.query_params.get("auth", "")
-if auth_token not in access_tokens or access_tokens[auth_token] < now_auth:
-    st.markdown("### 🔒 RET FİLYOS | ENGINEERING MDR DASHBOARD")
-    st.caption("Dashboard'u görüntülemek için erişim şifresini girin.")
-    with st.form("dashboard_login", clear_on_submit=True):
-        entered_password = st.text_input("Şifre", type="password")
-        submitted = st.form_submit_button("GİRİŞ YAP")
-    if submitted:
-        if hmac.compare_digest(entered_password, expected_password):
-            auth_token = secrets.token_urlsafe(32)
-            access_tokens[auth_token] = time.time() + 12 * 3600
-            st.query_params["auth"] = auth_token
-            st.rerun()
-        else:
-            st.error("Şifre hatalı.")
-    st.stop()
-else:
-    access_tokens[auth_token] = now_auth + 12 * 3600
+    auth_token = st.query_params.get("auth", "")
+    if auth_token not in access_tokens or access_tokens[auth_token] < now_auth:
+        st.markdown("### 🔒 RET FİLYOS | ENGINEERING MDR DASHBOARD")
+        st.caption("Dashboard'u görüntülemek için erişim şifresini girin.")
+        with st.form("dashboard_login", clear_on_submit=True):
+            entered_password = st.text_input("Şifre", type="password")
+            submitted = st.form_submit_button("GİRİŞ YAP")
+        if submitted:
+            if hmac.compare_digest(entered_password, expected_password):
+                auth_token = secrets.token_urlsafe(32)
+                access_tokens[auth_token] = time.time() + 12 * 3600
+                st.query_params["auth"] = auth_token
+                st.rerun()
+            else:
+                st.error("Şifre hatalı.")
+        st.stop()
+    else:
+        access_tokens[auth_token] = now_auth + 12 * 3600
 
-if st.button("🔒 ÇIKIŞ YAP", key="dashboard_logout"):
-    access_tokens.pop(auth_token, None)
-    st.query_params.clear()
-    st.rerun()
+    if st.button("🔒 ÇIKIŞ YAP", key="dashboard_logout"):
+        access_tokens.pop(auth_token, None)
+        st.query_params.clear()
+        st.rerun()
+
 
 DEFAULT_FILENAME = "555 PHASE 2 MDR (Engineering).xlsx"
 DEFAULT_FILE = Path(__file__).resolve().parent / DEFAULT_FILENAME
@@ -501,6 +507,14 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
             detail = detail.loc[detail["Engineering Identifier"].astype("string").str.strip().eq(selected_identifier).fillna(False)]
         if selected_bucket:
             detail = detail.loc[detail["Status"].map(detail_status_bucket).eq(selected_bucket)]
+    st.markdown("""<style>
+    .st-key-return_dashboard button, .st-key-return_dashboard button *,
+    .st-key-download_detail button, .st-key-download_detail button * {
+        color: #FF4055 !important;
+        -webkit-text-fill-color: #FF4055 !important;
+        font-weight: 800 !important;
+    }
+    </style>""", unsafe_allow_html=True)
     if st.button("← BACK TO DASHBOARD", key="return_dashboard"):
         st.query_params.clear()
         st.query_params["auth"] = auth_token
@@ -517,6 +531,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
         return _re.sub(r"[^A-Z0-9]", "", str(value).upper())
     requested = [
         ("SUBCONTRACTOR", ["SUBCONTRACTOR", "Originator"]),
+        ("ENGINEERING IDENTIFIER", ["Engineering Identifier", "ENGINEERING IDENTIFIER"]),
         ("OTC DOC NO.", ["OTC DOC NO.", "OTC Doc No."]),
         ("DRAWING NUMBER", ["DRAWING NUMBER", "Document No", "Document Number"]),
         ("DESCRIPTION", ["DESCRIPTION", "Title"]),
@@ -560,7 +575,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
     table{width:100%;border-collapse:separate;border-spacing:0;font-size:11px}thead th{position:sticky;top:0;z-index:5;padding:0;background:linear-gradient(90deg,#075A9E,#13A6B5);color:#fff;border-right:1px solid #C6D6E5;border-bottom:2px solid #9FB8CF;min-width:76px}
     .header-wrap{min-height:42px;display:flex;align-items:center;justify-content:center;padding:5px 3px;gap:4px}.header-label{font-size:10px;font-weight:900;white-space:normal;line-height:1.1;text-align:center}.filter-arrow{width:18px;height:22px;padding:0;border:0;border-radius:3px;background:rgba(255,255,255,.14);color:#fff;font-size:9px;font-weight:900;cursor:pointer}.filter-arrow:hover,.filter-arrow.active{background:#F4B942;color:#12385E}
     td{padding:7px;border-right:1px solid #E2EAF2;border-bottom:1px solid #E2EAF2;white-space:normal;line-height:1.2}tbody tr:nth-child(6n+1) td{background:#EAF4FF}tbody tr:nth-child(6n+2) td{background:#EAFBF8}tbody tr:nth-child(6n+3) td{background:#FFF5E6}tbody tr:nth-child(6n+4) td{background:#FDECEF}tbody tr:nth-child(6n+5) td{background:#F1EDFF}tbody tr:nth-child(6n) td{background:#F4F8FC}tbody tr:hover td{background:#D7EBFF!important}
-    th:nth-child(2),td:nth-child(2){min-width:205px;white-space:nowrap}th:nth-child(3),td:nth-child(3){min-width:52px;text-align:center;white-space:nowrap}th:nth-child(8),td:nth-child(8){min-width:190px;white-space:nowrap}th:nth-child(9),td:nth-child(9){min-width:96px;text-align:center;white-space:nowrap}
+    th:nth-child(3),td:nth-child(3){min-width:205px;white-space:nowrap}th:nth-child(4),td:nth-child(4){min-width:52px;text-align:center;white-space:nowrap}th:nth-child(9),td:nth-child(9){min-width:190px;white-space:nowrap}th:nth-child(10),td:nth-child(10){min-width:96px;text-align:center;white-space:nowrap}
     #popup{display:none;position:fixed;z-index:9999;width:270px;max-height:370px;padding:8px;border:1px solid #75A9CC;border-radius:7px;background:#fff;box-shadow:0 8px 25px rgba(12,50,85,.28)}#popup.open{display:block}.popup-title{font-size:10px;font-weight:900;color:#075A9E;margin-bottom:5px}#search{width:100%;height:28px;padding:4px 7px;border:1px solid #A9C5DB;border-radius:4px;font-size:10px}.tools,.actions,.sort-tools{display:flex;gap:5px;margin:6px 0}.sort-tools{display:none;flex-wrap:wrap}.sort-tools button{height:24px;padding:0 7px;border:0;border-radius:4px;background:#1767B2;color:#fff;font-size:8px;font-weight:900;cursor:pointer}#sort-clear{background:#718096!important}.tools button,.actions button{height:24px;padding:0 8px;border:0;border-radius:4px;color:#fff;font-size:9px;font-weight:900;cursor:pointer}#select-visible,#apply{background:#087F91}#clear,#cancel{background:#718096}#options{max-height:230px;overflow:auto;border:1px solid #D6E2EC;border-radius:4px;background:#FAFCFE}.option{display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid #E7EEF5;font-size:10px;cursor:pointer}.option:hover{background:#EAF4FF}.option input{accent-color:#087F91}.actions{justify-content:flex-end}.empty{padding:10px;text-align:center;color:#718096;font-size:10px}
     </style>
     <div class="toolbar"><span id="result-info" class="page-info"></span><button id="prev" class="page-btn" type="button">−</button><button id="next" class="page-btn" type="button">+</button></div>
@@ -591,7 +606,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
     xlsx = BytesIO()
     with pd.ExcelWriter(xlsx, engine="openpyxl") as writer:
         table.to_excel(writer, sheet_name="Documents", index=False)
-    st.download_button("⬇ DOWNLOAD XLSX", xlsx.getvalue(), "KPI_Documents.xlsx",
+    st.download_button("⬇ DOWNLOAD XLSX", xlsx.getvalue(), "KPI_Documents.xlsx", key="download_detail",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     components.html(interactive_table, height=725, scrolling=False)
     st.stop()
@@ -688,7 +703,7 @@ with left_panel:
                              ticktext=["<b>" + short_labels.get(str(x), str(x).replace("Issued for ", "")) + "</b>" for x in summary["Issue Type"]])
             fig.update_yaxes(title="Progress (%)", range=[0, 108])
             fig.update_traces(marker_line_width=0, width=0.48, textfont=dict(size=11,color="#102b4c",family="Inter, Arial"), showlegend=False)
-            fig.update_layout(height=235, margin=dict(l=8,r=8,t=29,b=24),
+            fig.update_layout(height=225, margin=dict(l=8,r=8,t=25,b=18),
                               paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",
                               font=dict(family="Inter, Arial",size=13,color="#122C50"))
             fig.update_yaxes(showgrid=True, gridcolor="#d7e2ee", title=None, range=[0,135], tickvals=[0,25,50,75,100], ticksuffix="%")
@@ -697,7 +712,7 @@ with left_panel:
     # Group directly by the Originator column in the selected MDR log.
     # Progress = sum of PROGRESS values / number of ALL Originator log rows.
     # Missing PROGRESS contributes zero; rows are not deduplicated.
-    originator_source = source_data.dropna(subset=["Originator"]).copy()
+    originator_source = filtered.dropna(subset=["Originator"]).copy()
     originator_source["Originator"] = originator_source["Originator"].astype(str).str.strip()
     originator_source = originator_source[originator_source["Originator"].ne("")]
     originator_data = (originator_source.groupby("Originator", dropna=False)
@@ -723,7 +738,7 @@ with left_panel:
                 textposition="outside", cliponaxis=False, texttemplate="<b>%{text}</b>", textfont=dict(size=11, color="#102b4c", family="Inter, Arial"),
                 hovertemplate="Originator: %{x}<br>Progress: %{y:.1f}%<br>Log records: %{customdata[0]}<br>Unique documents: %{customdata[1]}<br>Progress sum: %{customdata[2]:.1f}<extra></extra>",
                 showlegend=False, marker_line_width=0)
-            fig.update_layout(height=235,margin=dict(l=12,r=12,t=30,b=24),
+            fig.update_layout(height=225,margin=dict(l=12,r=12,t=25,b=18),
                               paper_bgcolor="#F3F6FB",plot_bgcolor="#F3F6FB",
                               font=dict(family="Inter, Arial",size=13,color="#122C50"),bargap=0.42)
             fig.update_xaxes(title=None,tickfont=dict(size=11,color="#122C50",family="Inter, Arial"),tickangle=0, tickmode="array", tickvals=originator_data["Originator"].tolist(), ticktext=["<b>"+str(v)+"</b>" for v in originator_data["Originator"]])
