@@ -474,14 +474,6 @@ def show_progress_group(df: pd.DataFrame, field: str, label: str) -> None:
 # Only the data source changes. All dashboard filters, KPIs, charts, links and
 # progress calculations below this block are intentionally left intact.
 share_url = _source_secret("ONEDRIVE_SHARE_URL", ONEDRIVE_SHARE_URL)
-with st.expander("⚙️ VERİ KAYNAĞI & FİLTRELER", expanded=False):
-    st.header("Veri kaynağı & filtreler")
-    st.caption(f"OneDrive Excel: {DEFAULT_FILENAME}")
-    if st.button("🔄 Veriyi yenile", width="stretch"):
-        fetch_onedrive_excel.clear()  # Force a fresh HTTP / Graph request.
-        read_mdr.clear()
-        st.rerun()
-
 try:
     data_token = ""  # No uploaded data/session token: every page uses OneDrive.
     with st.spinner("Güncel MDR Excel OneDrive'dan okunuyor..."):
