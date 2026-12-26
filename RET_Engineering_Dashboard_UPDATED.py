@@ -2,25 +2,27 @@
 
 Run:
     pip install streamlit pandas openpyxl plotly
-    streamlit run RET_Engineering_Dashboard_UPDATED.py
+    streamlit run RET_Engineering_Dashboard_OneDrive.py
 
-Place "555 PHASE 2 MDR (Engineering).xlsx" next to this script, or upload an
-Excel file from the application sidebar. The MAIN sheet's PROGRESS column is
-used directly; the dashboard does not infer percentages from Status.
+The Excel is read from the OneDrive sharing link below, without an upload.
+Use "Veriyi Yenile" to download its latest version. The MAIN sheet's
+PROGRESS column is used directly; no percentages are inferred from Status.
 """
 
 from __future__ import annotations
 
 from io import BytesIO
 from html import escape
-from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 import re
 import json
 import hashlib
 import secrets
 import time
 import hmac
+import zipfile
 
 import pandas as pd
 import plotly.express as px
@@ -83,7 +85,12 @@ if not LOCAL_NO_AUTH:
 
 
 DEFAULT_FILENAME = "555 PHASE 2 MDR (Engineering).xlsx"
-DEFAULT_FILE = Path(__file__).resolve().parent / DEFAULT_FILENAME
+# Anonymous sharing link. The dashboard must download the XLSX, not the HTML
+# Excel Online preview; no Microsoft login token is needed for this link.
+ONEDRIVE_EXCEL_URL = (
+    "https://ronesans-my.sharepoint.com/:x:/p/ilhan_altuntas/"
+    "cQqtKKXWAoN2SJEr_X_g6f25EgUDjyp1fmyDwGb687vlhd5EDA"
+)
 PERCENT_FIELD = "PROGRESS"
 CORE_FIELDS = ["OTC Doc No.", "Document No", "Title", "Issue Type", "Status"]
 OPTIONAL_FIELDS = [
@@ -190,6 +197,42 @@ def read_mdr(file_bytes: bytes) -> tuple[pd.DataFrame, str]:
     return data.reset_index(drop=True), selected
 
 
+@st.cache_data(show_spinner=False, max_entries=2)
+def download_onedrive_excel() -> bytes:
+    """Download the current XLSX from an anonymous OneDrive sharing link.
+
+    Cached during normal Streamlit reruns and full-page detail navigation.
+    Cleared only by the user's Veriyi Yenile button.
+    """
+    parts = urlsplit(ONEDRIVE_EXCEL_URL)
+    if parts.scheme != "https" or parts.hostname != "ronesans-my.sharepoint.com":
+        raise ValueError("OneDrive Excel bağlantısı beklenen SharePoint adresinde değil.")
+
+    # A shared Excel view URL serves HTML by default. Asking for download=1
+    # requests the underlying XLSX from the anonymous sharing endpoint.
+    parameters = dict(parse_qsl(parts.query, keep_blank_values=True))
+    parameters["download"] = "1"
+    download_url = urlunsplit(parts._replace(query=urlencode(parameters)))
+    request = Request(download_url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; RETEngineeringDashboard/1.0)",
+        "Accept": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/octet-stream,*/*",
+    })
+    try:
+        with urlopen(request, timeout=60) as response:
+            # Same 200 MiB safety bound as the original Streamlit uploader.
+            payload = response.read(200 * 1024 * 1024 + 1)
+    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        raise ValueError(f"OneDrive Excel indirilemedi: {exc}") from exc
+    if len(payload) > 200 * 1024 * 1024:
+        raise ValueError("OneDrive Excel dosyası 200 MB sınırını aşıyor.")
+    if not zipfile.is_zipfile(BytesIO(payload)):
+        raise ValueError(
+            "OneDrive bağlantısı Excel dosyası yerine web sayfası döndürdü. "
+            "Paylaşım bağlantısında anonim indirme izni olduğundan emin olun."
+        )
+    return payload
+
+
 def aggregate_otc(df: pd.DataFrame) -> pd.DataFrame:
     """One row per OTC Doc No.; progress is the mean of known row percentages."""
     def join_labels(series: pd.Series) -> str:
@@ -267,49 +310,18 @@ def show_progress_group(df: pd.DataFrame, field: str, label: str) -> None:
 
 with st.expander("⚙️ VERİ KAYNAĞI & FİLTRELER", expanded=False):
     st.header("Veri kaynağı & filtreler")
-    uploaded = st.file_uploader("Güncel MDR Excel dosyasını yükle", type=["xlsx"])
-    if st.button("🔄 Veriyi yenile", width="stretch"):
-        st.cache_data.clear()
+    st.text_input("OneDrive Excel bağlantısı", value=ONEDRIVE_EXCEL_URL, disabled=True)
+    if st.button("🔄 Veriyi Yenile", width="stretch"):
+        download_onedrive_excel.clear()
         st.rerun()
 
-# Keep uploaded Excel bytes across full-page link navigation. Streamlit's
-# file_uploader belongs to a browser session and cannot survive an anchor reload.
-# The opaque URL token refers to a short-lived in-memory server cache.
-@st.cache_resource
-def _uploaded_workbooks():
-    return {}
-
-workbook_store = _uploaded_workbooks()
-now = time.time()
-for old_token, record in list(workbook_store.items()):
-    if now - record[2] > 12 * 3600:
-        workbook_store.pop(old_token, None)
-
 try:
-    data_token = st.query_params.get("data_token", "")
-    if uploaded is not None:
-        fresh_bytes = uploaded.getvalue()
-        fingerprint = hashlib.sha256(fresh_bytes).hexdigest()
-        if (not data_token or data_token not in workbook_store or
-                workbook_store[data_token][3] != fingerprint):
-            data_token = secrets.token_urlsafe(24)
-        workbook_store[data_token] = (fresh_bytes, uploaded.name, now, fingerprint)
-        st.query_params["data_token"] = data_token
-        workbook_bytes, workbook_name = fresh_bytes, uploaded.name
-    elif data_token in workbook_store:
-        workbook_bytes, workbook_name = workbook_store[data_token][:2]
-        workbook_store[data_token] = (*workbook_store[data_token][:2], now,
-                                      workbook_store[data_token][3])
-    elif DEFAULT_FILE.exists():
-        workbook_bytes = DEFAULT_FILE.read_bytes()
-        workbook_name = DEFAULT_FILE.name
-        data_token = ""
-    else:
-        st.info("Yüklenen Excel oturumu bulunamadı. Lütfen Excel dosyasını yeniden yükleyin.")
-        st.stop()
+    data_token = ""  # No uploaded workbook to persist in URL query parameters.
+    workbook_bytes = download_onedrive_excel()
+    workbook_name = DEFAULT_FILENAME
     source_data, source_sheet = read_mdr(workbook_bytes)
 except Exception as error:
-    st.error(f"MDR Excel okunamadı: {error}")
+    st.error(f"OneDrive MDR Excel okunamadı: {error}")
     st.stop()
 
 # Restore dashboard selections when opening a document list or returning to the dashboard.
@@ -571,7 +583,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
     *{box-sizing:border-box}body{margin:0;background:#fff;font-family:Arial,sans-serif;color:#183451}
     .toolbar{height:32px;display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:1px 3px}
     .page-info{font-size:10px;font-weight:900;color:#075A9E}.page-btn{width:24px;height:24px;border:0;border-radius:4px;background:#1767B2;color:#fff;font-weight:900;cursor:pointer}.page-btn:disabled{opacity:.35;cursor:default}
-    .detail-table-scroll{height:auto;max-height:none;overflow-x:auto;overflow-y:visible;border:1px solid #C9D8E6;border-radius:7px;background:#fff}
+    .detail-table-scroll{height:680px;overflow:auto;border:1px solid #C9D8E6;border-radius:7px;background:#fff}
     table{width:100%;border-collapse:separate;border-spacing:0;font-size:11px}thead th{position:sticky;top:0;z-index:5;padding:0;background:linear-gradient(90deg,#075A9E,#13A6B5);color:#fff;border-right:1px solid #C6D6E5;border-bottom:2px solid #9FB8CF;min-width:76px}
     .header-wrap{min-height:42px;display:flex;align-items:center;justify-content:center;padding:5px 3px;gap:4px}.header-label{font-size:10px;font-weight:900;white-space:normal;line-height:1.1;text-align:center}.filter-arrow{width:18px;height:22px;padding:0;border:0;border-radius:3px;background:rgba(255,255,255,.14);color:#fff;font-size:9px;font-weight:900;cursor:pointer}.filter-arrow:hover,.filter-arrow.active{background:#F4B942;color:#12385E}
     td{padding:7px;border-right:1px solid #E2EAF2;border-bottom:1px solid #E2EAF2;white-space:normal;line-height:1.2}tbody tr:nth-child(6n+1) td{background:#EAF4FF}tbody tr:nth-child(6n+2) td{background:#EAFBF8}tbody tr:nth-child(6n+3) td{background:#FFF5E6}tbody tr:nth-child(6n+4) td{background:#FDECEF}tbody tr:nth-child(6n+5) td{background:#F1EDFF}tbody tr:nth-child(6n) td{background:#F4F8FC}tbody tr:hover td{background:#D7EBFF!important}
@@ -584,7 +596,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
     <script id="columns-data" type="application/json">__COLUMNS__</script><script id="rows-data" type="application/json">__ROWS__</script><script id="reset-data" type="application/json">__RESET__</script>
     <script>
     (function(){
-      const columns=JSON.parse(document.getElementById('columns-data').textContent),allRows=JSON.parse(document.getElementById('rows-data').textContent),pageSize=15;
+      const columns=JSON.parse(document.getElementById('columns-data').textContent),allRows=JSON.parse(document.getElementById('rows-data').textContent),pageSize=250;
       const thead=document.getElementById('thead'),tbody=document.getElementById('tbody'),popup=document.getElementById('popup'),search=document.getElementById('search'),options=document.getElementById('options'),info=document.getElementById('result-info'),prev=document.getElementById('prev'),next=document.getElementById('next');
       const resetToken=JSON.parse(document.getElementById('reset-data').textContent||'""');const filters={};let page=1,currentCol=null,draft=new Set(),filteredRows=allRows,sortState=null;
       function esc(v){return String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
@@ -608,7 +620,7 @@ if selected_kpi or selected_identifier or selected_bucket or selected_matrix_tot
         table.to_excel(writer, sheet_name="Documents", index=False)
     st.download_button("⬇ DOWNLOAD XLSX", xlsx.getvalue(), "KPI_Documents.xlsx", key="download_detail",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    components.html(interactive_table, height=1050, scrolling=False)
+    components.html(interactive_table, height=725, scrolling=False)
     st.stop()
 
 st.subheader("DOCUMENT STATUS SUMMARY")
