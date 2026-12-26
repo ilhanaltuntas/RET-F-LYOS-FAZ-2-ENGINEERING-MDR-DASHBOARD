@@ -2,20 +2,22 @@
 
 Run:
     pip install streamlit pandas openpyxl plotly
-    streamlit run RET_Engineering_Dashboard_OneDrive.py
+    streamlit run RET_Engineering_Dashboard_UPDATED.py
 
-The Excel is read from the OneDrive sharing link below, without an upload.
-Use "Veriyi Yenile" to download its latest version. The MAIN sheet's
-PROGRESS column is used directly; no percentages are inferred from Status.
+Reads the live MDR XLSX through its OneDrive sharing link, without an upload.
+The MAIN sheet's PROGRESS column is used directly; the dashboard does not
+infer percentages from Status.
 """
 
 from __future__ import annotations
 
 from io import BytesIO
 from html import escape
+from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+import base64
 import re
 import json
 import hashlib
@@ -85,9 +87,9 @@ if not LOCAL_NO_AUTH:
 
 
 DEFAULT_FILENAME = "555 PHASE 2 MDR (Engineering).xlsx"
-# Anonymous sharing link. The dashboard must download the XLSX, not the HTML
-# Excel Online preview; no Microsoft login token is needed for this link.
-ONEDRIVE_EXCEL_URL = (
+# This is an Excel sharing link (not the OneDrive HTML preview page for the .py file).
+# May be overridden via Streamlit Secrets or the environment without editing the dashboard.
+DEFAULT_ONEDRIVE_MDR_URL = (
     "https://ronesans-my.sharepoint.com/:x:/p/ilhan_altuntas/"
     "cQqtKKXWAoN2SJEr_X_g6f25EgUDjyp1fmyDwGb687vlhd5EDA"
 )
@@ -197,40 +199,79 @@ def read_mdr(file_bytes: bytes) -> tuple[pd.DataFrame, str]:
     return data.reset_index(drop=True), selected
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
-def download_onedrive_excel() -> bytes:
-    """Download the current XLSX from an anonymous OneDrive sharing link.
+def _onedrive_download_urls(sharing_url: str) -> list[str]:
+    """Try binary download endpoints, not the HTML Office preview URL."""
+    sharing_url = sharing_url.strip()
+    parts = urlsplit(sharing_url)
+    if parts.scheme != "https" or not parts.hostname or not parts.hostname.endswith(".sharepoint.com"):
+        raise ValueError("OneDrive MDR bağlantısı HTTPS SharePoint paylaşım URL'si olmalıdır.")
+    clean = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["download"] = "1"
+    direct = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    # The /:x:/p/... sharing address typically serves a browser viewer by default.
+    # These endpoints request the underlying file instead. Their availability can
+    # depend on SharePoint's sharing-link policy and may differ between tenants.
+    download_endpoint = f"{parts.scheme}://{parts.netloc}/_layouts/15/download.aspx"
+    encoded_share = urlencode({"share": clean})
+    share_token = parts.path.rsplit("/", 1)[-1]
+    urls = [
+        direct,
+        f"{download_endpoint}?{encoded_share}",
+        f"{download_endpoint}?{urlencode({'share': share_token})}",
+    ]
+    # Public sharing-URL content API: a last resort that may return 401 for some
+    # corporate SharePoint tenants despite 'Anyone with the link' permissions.
+    sharing_id = base64.urlsafe_b64encode(clean.encode("utf-8")).decode("ascii").rstrip("=")
+    urls.append(f"https://api.onedrive.com/v1.0/shares/u!{sharing_id}/root/content")
+    return list(dict.fromkeys(urls))
 
-    Cached during normal Streamlit reruns and full-page detail navigation.
-    Cleared only by the user's Veriyi Yenile button.
-    """
-    parts = urlsplit(ONEDRIVE_EXCEL_URL)
-    if parts.scheme != "https" or parts.hostname != "ronesans-my.sharepoint.com":
-        raise ValueError("OneDrive Excel bağlantısı beklenen SharePoint adresinde değil.")
 
-    # A shared Excel view URL serves HTML by default. Asking for download=1
-    # requests the underlying XLSX from the anonymous sharing endpoint.
-    parameters = dict(parse_qsl(parts.query, keep_blank_values=True))
-    parameters["download"] = "1"
-    download_url = urlunsplit(parts._replace(query=urlencode(parameters)))
-    request = Request(download_url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; RETEngineeringDashboard/1.0)",
-        "Accept": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/octet-stream,*/*",
-    })
+def _is_xlsx(payload: bytes) -> bool:
+    """An XLSX is a ZIP package with actual OOXML workbook parts."""
+    if not payload.startswith(b"PK\x03\x04"):
+        return False
     try:
-        with urlopen(request, timeout=60) as response:
-            # Same 200 MiB safety bound as the original Streamlit uploader.
-            payload = response.read(200 * 1024 * 1024 + 1)
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        raise ValueError(f"OneDrive Excel indirilemedi: {exc}") from exc
-    if len(payload) > 200 * 1024 * 1024:
-        raise ValueError("OneDrive Excel dosyası 200 MB sınırını aşıyor.")
-    if not zipfile.is_zipfile(BytesIO(payload)):
-        raise ValueError(
-            "OneDrive bağlantısı Excel dosyası yerine web sayfası döndürdü. "
-            "Paylaşım bağlantısında anonim indirme izni olduğundan emin olun."
-        )
-    return payload
+        with zipfile.ZipFile(BytesIO(payload)) as book:
+            names = set(book.namelist())
+            return "[Content_Types].xml" in names and "xl/workbook.xml" in names
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return False
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=2)
+def download_onedrive_mdr(sharing_url: str) -> bytes:
+    """Fetch fresh Excel bytes. Never pass a SharePoint HTML page to pandas."""
+    errors = []
+    for index, url in enumerate(_onedrive_download_urls(sharing_url), start=1):
+        try:
+            request = Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (compatible; RET-MDR-Dashboard/1.0)",
+                "Accept": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/octet-stream,*/*",
+            })
+            with urlopen(request, timeout=25) as reply:
+                # Cap unexpected HTML/error responses as well as huge payloads.
+                raw = reply.read(100 * 1024 * 1024 + 1)
+                content_type = reply.headers.get("Content-Type", "").lower()
+            if len(raw) > 100 * 1024 * 1024:
+                errors.append(f"Yöntem {index}: dosya 100 MB sınırını aşıyor")
+                continue
+            if _is_xlsx(raw):
+                return raw
+            if b"<html" in raw[:2048].lower() or "text/html" in content_type:
+                errors.append(f"Yöntem {index}: XLSX yerine HTML görüntüleme sayfası geldi")
+            else:
+                errors.append(f"Yöntem {index}: geçerli XLSX içeriği gelmedi")
+        except HTTPError as exc:
+            errors.append(f"Yöntem {index}: HTTP {exc.code}")
+        except (URLError, TimeoutError, OSError) as exc:
+            errors.append(f"Yöntem {index}: bağlantı hatası ({type(exc).__name__})")
+    raise RuntimeError(
+        "Paylaşım bağlantısındaki görüntüleme izni dosyayı otomatik indirmeyi "
+        "garanti etmiyor. İndirme uç noktaları gerçek XLSX vermedi. "
+        + "; ".join(errors)
+        + ". SharePoint doğrudan indirmeyi sunmuyorsa yetkili Microsoft Graph erişimi gerekir."
+    )
 
 
 def aggregate_otc(df: pd.DataFrame) -> pd.DataFrame:
@@ -310,14 +351,20 @@ def show_progress_group(df: pd.DataFrame, field: str, label: str) -> None:
 
 with st.expander("⚙️ VERİ KAYNAĞI & FİLTRELER", expanded=False):
     st.header("Veri kaynağı & filtreler")
-    st.text_input("OneDrive Excel bağlantısı", value=ONEDRIVE_EXCEL_URL, disabled=True)
-    if st.button("🔄 Veriyi Yenile", width="stretch"):
-        download_onedrive_excel.clear()
+    st.caption("MDR verisi OneDrive paylaşım bağlantısından okunur; dosya yükleme gerekmez.")
+    if st.button("🔄 Veriyi yenile", width="stretch"):
+        st.cache_data.clear()
         st.rerun()
 
 try:
-    data_token = ""  # No uploaded workbook to persist in URL query parameters.
-    workbook_bytes = download_onedrive_excel()
+    # No browser-upload state; full-page KPI links still resolve to the same data.
+    data_token = ""
+    try:
+        onedrive_url = str(st.secrets.get("ONEDRIVE_MDR_URL", "")).strip()
+    except (FileNotFoundError, KeyError):
+        onedrive_url = ""
+    onedrive_url = onedrive_url or os.environ.get("ONEDRIVE_MDR_URL", "").strip() or DEFAULT_ONEDRIVE_MDR_URL
+    workbook_bytes = download_onedrive_mdr(onedrive_url)
     workbook_name = DEFAULT_FILENAME
     source_data, source_sheet = read_mdr(workbook_bytes)
 except Exception as error:
